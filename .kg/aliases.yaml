@@ -1,0 +1,3 @@
+# Alternate strings -> canonical node IDs
+README: doc:readme
+ScriptReloader: module:scriptreloader
