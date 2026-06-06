@@ -13,6 +13,7 @@ Authored by Kevyn Watkins.
 ```powershell
 dotnet restore ScriptReloader.sln
 dotnet build ScriptReloader.sln -c Release
+dotnet test ScriptReloader.sln -c Release --no-build
 ```
 
 **Single-file portable publish** (self-contained `win-x64`, one `ScriptReloader.exe`, no PDB, embedded `appsettings.json` defaults):
@@ -21,7 +22,7 @@ dotnet build ScriptReloader.sln -c Release
 dotnet publish ScriptReloader/ScriptReloader.csproj -c Release -p:PublishProfile=portable-win-x64 -o ./artifacts/portable
 ```
 
-There is no test project yet; CI only builds. Prefer adding tests under a `tests/` folder if you introduce testable core logic.
+Core logic tests live in `tests/ScriptReloader.Core.Tests/` (xUnit). CI builds and runs tests on Windows.
 
 WPF requires **Windows** to build and run. Do not assume Linux agents can compile the WPF project.
 
@@ -57,6 +58,7 @@ WPF requires **Windows** to build and run. Do not assume Linux agents can compil
 | `ScriptReloader/Properties/PublishProfiles/portable-win-x64.pubxml` | Single-file self-contained win-x64 publish (no PDB) |
 | `ScriptReloader/Services/` | SSH + Docker remote execution, session store |
 | `ScriptReloader/Models/` | Options, DTOs, JSON converters |
+| `tests/ScriptReloader.Core.Tests/` | xUnit tests for quoting, validation, JSON |
 | `.github/workflows/` | CI |
 | `.cursor/rules/` | Cursor agent rules (semver, commits, security) |
 
