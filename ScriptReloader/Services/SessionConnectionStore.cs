@@ -8,97 +8,96 @@ namespace ScriptReloader.Services;
 
 public static class SessionConnectionStore
 {
-    private static readonly JsonSerializerOptions JsonReadOptions = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true,
-    };
-
-    private static readonly JsonSerializerOptions JsonWriteOptions = new()
-    {
-        WriteIndented = true,
-    };
-
     private static string FilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "ScriptReloader",
         "session.json");
 
-    /// <summary>Host, port, username, and decrypted password when present.</summary>
-    public static bool TryLoad(out string host, out int port, out string username, out string? password)
+    /// <summary>Loads remembered connection fields when present and valid.</summary>
+    public static SessionLoadStatus TryLoad(ConnectionDraft draft, out string? failureReason)
     {
-        host = "";
-        port = 22;
-        username = "";
-        password = null;
+        failureReason = null;
+        draft.Host = "";
+        draft.Port = 22;
+        draft.Username = "";
+        draft.Password = "";
+        draft.Remember = false;
 
         try
         {
             if (!File.Exists(FilePath))
             {
-                return false;
+                return SessionLoadStatus.Absent;
             }
 
             var json = File.ReadAllText(FilePath);
-            var dto = JsonSerializer.Deserialize<SavedConnectionDto>(json, JsonReadOptions);
+            var dto = JsonSerializer.Deserialize<SavedConnectionDto>(json, AppJsonOptions.Read);
             if (dto is null)
             {
-                return false;
+                failureReason = "Saved connection file is empty or unreadable.";
+                return SessionLoadStatus.Invalid;
             }
 
-            host = dto.Host ?? "";
-            port = dto.Port is > 0 and <= 65535 ? dto.Port : 22;
-            username = dto.Username ?? "";
+            draft.Host = dto.Host ?? "";
+            draft.Port = dto.Port is > 0 and <= 65535 ? dto.Port : 22;
+            draft.Username = dto.Username ?? "";
             if (!string.IsNullOrEmpty(dto.PasswordProtected))
             {
                 var cipher = Convert.FromBase64String(dto.PasswordProtected);
                 var plain = ProtectedData.Unprotect(cipher, null, DataProtectionScope.CurrentUser);
-                password = Encoding.UTF8.GetString(plain);
+                draft.Password = Encoding.UTF8.GetString(plain);
             }
 
-            return true;
+            draft.Remember = true;
+            return SessionLoadStatus.Loaded;
         }
         catch (CryptographicException)
         {
-            return false;
+            failureReason = "Saved password could not be decrypted for this Windows user.";
+            return SessionLoadStatus.Invalid;
         }
         catch (FormatException)
         {
-            return false;
+            failureReason = "Saved connection file is corrupt.";
+            return SessionLoadStatus.Invalid;
         }
         catch (JsonException)
         {
-            return false;
+            failureReason = "Saved connection file is not valid JSON.";
+            return SessionLoadStatus.Invalid;
         }
-        catch (IOException)
+        catch (IOException ex)
         {
-            return false;
+            failureReason = ex.Message;
+            return SessionLoadStatus.Invalid;
         }
     }
 
-    public static void Save(string host, int port, string username, string? passwordPlain)
+    public static void Save(ConnectionDraft draft)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
 
         string? protectedB64 = null;
-        if (!string.IsNullOrEmpty(passwordPlain))
+        if (!string.IsNullOrEmpty(draft.Password))
         {
-            var plainBytes = Encoding.UTF8.GetBytes(passwordPlain);
+            var plainBytes = Encoding.UTF8.GetBytes(draft.Password);
             var cipher = ProtectedData.Protect(plainBytes, null, DataProtectionScope.CurrentUser);
             protectedB64 = Convert.ToBase64String(cipher);
         }
 
         var dto = new SavedConnectionDto
         {
-            Host = host,
-            Port = port,
-            Username = username,
+            Host = draft.Host,
+            Port = draft.Port,
+            Username = draft.Username,
             PasswordProtected = protectedB64,
         };
 
-        var json = JsonSerializer.Serialize(dto, JsonWriteOptions);
-        File.WriteAllText(FilePath, json);
+        var json = JsonSerializer.Serialize(dto, AppJsonOptions.WriteIndented);
+        var directory = Path.GetDirectoryName(FilePath)!;
+        var tempPath = Path.Combine(directory, "session.json.tmp");
+        File.WriteAllText(tempPath, json);
+        File.Move(tempPath, FilePath, overwrite: true);
     }
 
     public static void Clear()

@@ -7,13 +7,6 @@ namespace ScriptReloader.Services;
 
 public sealed class SshDockerService : IDisposable
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true,
-    };
-
     private readonly SemaphoreSlim _gate = new(1, 1);
     private SshClient? _client;
 
@@ -54,7 +47,7 @@ public sealed class SshDockerService : IDisposable
         _client = null;
     }
 
-    public async Task<IReadOnlyList<ContainerInfo>> ListContainersAsync(
+    public async Task<ContainerListResult> ListContainersAsync(
         TimeSpan commandTimeout,
         CancellationToken cancellationToken = default)
     {
@@ -68,15 +61,25 @@ public sealed class SshDockerService : IDisposable
 
         var list = new List<ContainerInfo>();
         var parseFailures = 0;
+        var skippedWithoutLifecycleTarget = 0;
         foreach (var line in result.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                var row = JsonSerializer.Deserialize<ContainerInfo>(line, JsonOptions);
-                if (row is not null)
+                var row = JsonSerializer.Deserialize<ContainerInfo>(line, AppJsonOptions.Read);
+                if (row is null)
+                {
+                    continue;
+                }
+
+                if (row.CanRunLifecycle)
                 {
                     list.Add(row);
+                }
+                else
+                {
+                    skippedWithoutLifecycleTarget++;
                 }
             }
             catch (JsonException)
@@ -103,6 +106,13 @@ public sealed class SshDockerService : IDisposable
                 hint.Append('.');
             }
 
+            if (skippedWithoutLifecycleTarget > 0)
+            {
+                hint.Append(" Rows without id/name: ");
+                hint.Append(skippedWithoutLifecycleTarget);
+                hint.Append('.');
+            }
+
             hint.Append(" First line: ");
             hint.Append(sample);
             if (!string.IsNullOrWhiteSpace(result.StdErr))
@@ -114,130 +124,76 @@ public sealed class SshDockerService : IDisposable
             throw new InvalidOperationException(hint.ToString());
         }
 
-        return list;
+        return new ContainerListResult(list, parseFailures, skippedWithoutLifecycleTarget);
     }
 
-    /// <summary>
-    /// Runs one remote <c>docker restart --time 10</c> with every target as a separate single-quoted argument
-    /// (same as listing multiple names/IDs on one <c>docker restart</c> line).
-    /// </summary>
-    public async Task RestartContainersAsync(
+    public Task RestartContainersAsync(
         IReadOnlyList<string> containerIdsOrNames,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken = default)
     {
-        var args = BuildQuotedContainerArgs(containerIdsOrNames);
-        var remoteCommand = $"docker restart --time 10 {args}";
-        var result = await RunDockerCommandAsync(remoteCommand, commandTimeout, cancellationToken).ConfigureAwait(false);
-        if (result.ExitCode != 0)
-        {
-            throw new InvalidOperationException(
-                BuildDockerErrorMessage("docker restart", result));
-        }
-    }
-
-    public Task RestartContainerAsync(
-        string containerIdOrName,
-        TimeSpan commandTimeout,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(containerIdOrName);
-        return RestartContainersAsync(new[] { containerIdOrName }, commandTimeout, cancellationToken);
+        return RunContainerLifecycleAsync("restart", containerIdsOrNames, useStopTimeout: true, commandTimeout, cancellationToken);
     }
 
     /// <summary>
-    /// Restarts every running container in one remote shell: <c>docker restart $(docker ps -q)</c>.
-    /// No-op (exit 0) when nothing is running.
+    /// Restarts every running container using quoted batch restart after listing ids with <c>docker ps -q</c>.
+    /// No-op when nothing is running.
     /// </summary>
     public async Task RestartAllRunningContainersAsync(
         TimeSpan commandTimeout,
         CancellationToken cancellationToken = default)
     {
-        const string remoteCommand =
-            "sh -c 'if [ -n \"$(docker ps -q)\" ]; then docker restart $(docker ps -q); fi'";
-        var result = await RunDockerCommandAsync(remoteCommand, commandTimeout, cancellationToken).ConfigureAwait(false);
-        if (result.ExitCode != 0)
+        const string listCommand = "docker ps -q";
+        var listResult = await RunDockerCommandAsync(listCommand, commandTimeout, cancellationToken).ConfigureAwait(false);
+        if (listResult.ExitCode != 0)
         {
             throw new InvalidOperationException(
-                BuildDockerErrorMessage("docker restart (all running)", result));
+                BuildDockerErrorMessage("docker ps -q", listResult));
         }
+
+        var runningIds = listResult.StdOut
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToList();
+        if (runningIds.Count == 0)
+        {
+            return;
+        }
+
+        await RestartContainersAsync(runningIds, commandTimeout, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// One remote <c>docker stop --time 10</c> with multiple single-quoted container arguments.
-    /// </summary>
-    public async Task StopContainersAsync(
+    public Task StopContainersAsync(
         IReadOnlyList<string> containerIdsOrNames,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken = default)
     {
-        var args = BuildQuotedContainerArgs(containerIdsOrNames);
-        var remoteCommand = $"docker stop --time 10 {args}";
-        var result = await RunDockerCommandAsync(remoteCommand, commandTimeout, cancellationToken).ConfigureAwait(false);
-        if (result.ExitCode != 0)
-        {
-            throw new InvalidOperationException(
-                BuildDockerErrorMessage("docker stop", result));
-        }
+        return RunContainerLifecycleAsync("stop", containerIdsOrNames, useStopTimeout: true, commandTimeout, cancellationToken);
     }
 
-    public Task StopContainerAsync(
-        string containerIdOrName,
-        TimeSpan commandTimeout,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(containerIdOrName);
-        return StopContainersAsync(new[] { containerIdOrName }, commandTimeout, cancellationToken);
-    }
-
-    /// <summary>
-    /// One remote <c>docker start</c> with multiple single-quoted container arguments.
-    /// </summary>
-    public async Task StartContainersAsync(
+    public Task StartContainersAsync(
         IReadOnlyList<string> containerIdsOrNames,
         TimeSpan commandTimeout,
         CancellationToken cancellationToken = default)
     {
-        var args = BuildQuotedContainerArgs(containerIdsOrNames);
-        var remoteCommand = $"docker start {args}";
+        return RunContainerLifecycleAsync("start", containerIdsOrNames, useStopTimeout: false, commandTimeout, cancellationToken);
+    }
+
+    private async Task RunContainerLifecycleAsync(
+        string dockerVerb,
+        IReadOnlyList<string> containerIdsOrNames,
+        bool useStopTimeout,
+        TimeSpan commandTimeout,
+        CancellationToken cancellationToken)
+    {
+        var args = DockerShellQuoting.BuildQuotedContainerArgs(containerIdsOrNames);
+        var timeoutFlag = useStopTimeout ? " --time 10" : "";
+        var remoteCommand = $"docker {dockerVerb}{timeoutFlag} {args}";
         var result = await RunDockerCommandAsync(remoteCommand, commandTimeout, cancellationToken).ConfigureAwait(false);
         if (result.ExitCode != 0)
         {
             throw new InvalidOperationException(
-                BuildDockerErrorMessage("docker start", result));
+                BuildDockerErrorMessage($"docker {dockerVerb}", result));
         }
-    }
-
-    public Task StartContainerAsync(
-        string containerIdOrName,
-        TimeSpan commandTimeout,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(containerIdOrName);
-        return StartContainersAsync(new[] { containerIdOrName }, commandTimeout, cancellationToken);
-    }
-
-    /// <summary>Space-separated single-quoted container ids/names for POSIX shell.</summary>
-    private static string BuildQuotedContainerArgs(IReadOnlyList<string> containerIdsOrNames)
-    {
-        ArgumentNullException.ThrowIfNull(containerIdsOrNames);
-        if (containerIdsOrNames.Count == 0)
-        {
-            throw new ArgumentException("At least one container id or name is required.", nameof(containerIdsOrNames));
-        }
-
-        var parts = new List<string>(containerIdsOrNames.Count);
-        foreach (var raw in containerIdsOrNames)
-        {
-            if (string.IsNullOrWhiteSpace(raw))
-            {
-                throw new ArgumentException("Container id or name cannot be empty.", nameof(containerIdsOrNames));
-            }
-
-            parts.Add($"'{EscapeForSingleQuotedUnixShell(raw)}'");
-        }
-
-        return string.Join(" ", parts);
     }
 
     private async Task<DockerCommandResult> RunDockerCommandAsync(
@@ -304,12 +260,6 @@ public sealed class SshDockerService : IDisposable
         }
 
         return sb.ToString();
-    }
-
-    /// <summary>Wrap for use inside single-quoted POSIX shell argument.</summary>
-    private static string EscapeForSingleQuotedUnixShell(string value)
-    {
-        return value.Replace("'", "'\\''", StringComparison.Ordinal);
     }
 
     public void Dispose()

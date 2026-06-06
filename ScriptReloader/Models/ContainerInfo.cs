@@ -29,6 +29,13 @@ public sealed class ContainerInfo
         }
     }
 
+    /// <summary>Row has an id or a non-empty container name usable for docker lifecycle commands.</summary>
+    public bool HasLifecycleTarget =>
+        !string.IsNullOrWhiteSpace(Id)
+        || Names is { Count: > 0 } && !string.IsNullOrWhiteSpace(Names[0].TrimStart('/'));
+
     /// <summary>Prefer container ID for <c>docker stop</c>/<c>start</c>/<c>restart</c> to avoid shell metacharacters in names.</summary>
     public string RestartTarget => string.IsNullOrWhiteSpace(Id) ? DisplayName : Id;
+
+    public bool CanRunLifecycle => HasLifecycleTarget && !string.IsNullOrWhiteSpace(RestartTarget);
 }
